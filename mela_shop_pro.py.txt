@@ -1,0 +1,162 @@
+import os
+import asyncio
+import random
+import logging
+from aiogram import Bot, Dispatcher, types
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils import executor
+
+# Теперь бот ищет переменную с именем BOT_TOKEN в настройках сервера
+API_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = 1031081285
+ADMIN_ID = 1031081285
+CARD_INFO = "2202206815752915"
+RECEIVER_NAME = "Ангелина Андреевна К."
+
+logging.basicConfig(level=logging.INFO)
+
+storage = MemoryStorage()
+bot = Bot(token=API_TOKEN)
+dp = Dispatcher(bot, storage=storage)
+
+class OrderState(StatesGroup):
+    WaitingForName = State()
+    WaitingForEmail = State()
+    WaitingForAddress = State()
+    WaitingForPayment = State()
+
+CATALOG = {
+    "volokonovka": {"name": "Волоконовка", "price": 150, "desc": "Классика, легкий укус.", "image": "https://via.placeholder.com/400x300.png?text=Volokonovka"},
+    "vatutin": {"name": "Ватутин", "price": 160, "desc": "Твердый, вкус сырости.", "image": "https://via.placeholder.com/400x300.png?text=Vatutin"},
+    "sevryukovo": {"name": "Севрюково", "price": 150, "desc": "Бархатный, нежная кашица.", "image": "https://via.placeholder.com/400x300.png?text=Sevryukovo"},
+    "ryzhik": {"name": "Рыжик", "price": 180, "desc": "Глиномел, вкус земли.", "image": "https://via.placeholder.com/400x300.png?text=Ryzhik"},
+    "kapriz": {"name": "Каприз", "price": 170, "desc": "Звонкий хруст, свежесть.", "image": "https://via.placeholder.com/400x300.png?text=Kapriz"},
+    "mint": {"name": "Мятный", "price": 200, "desc": "Освежающий мел.", "image": "https://via.placeholder.com/400x300.png?text=Mint"}
+}
+
+USER_CARTS = {}
+
+# --- КЛАВИАТУРЫ ---
+def main_menu_kb():
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(InlineKeyboardButton("💎 Каталог Мела", callback_data="menu_catalog"),
+           InlineKeyboardButton("🛒 Корзина", callback_data="cart_show"))
+    return kb
+
+# --- ОБРАБОТЧИКИ ---
+
+@dp.message_handler(commands=['start'], state="*")
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.finish()
+    user_id = message.from_user.id
+    if user_id not in USER_CARTS:
+        USER_CARTS[user_id] = {"items": [], "promo": 0}
+    await message.answer("✨ Mela Shop приветствует вас!", reply_markup=main_menu_kb())
+
+@dp.callback_query_handler(lambda c: c.data == 'back_main', state="*")
+async def process_back_main(call: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    await call.message.edit_text("Главное меню:", reply_markup=main_menu_kb())
+
+@dp.callback_query_handler(lambda c: c.data == 'menu_catalog', state="*")
+async def show_catalog(call: types.CallbackQuery):
+    kb = InlineKeyboardMarkup(row_width=2)
+    for key, val in CATALOG.items():
+        kb.insert(InlineKeyboardButton(val['name'], callback_data=f"view_{key}"))
+    kb.add(InlineKeyboardButton("🔙 Назад", callback_data="back_main"))
+    await call.message.edit_text("Выберите сорт:", reply_markup=kb)
+
+@dp.callback_query_handler(lambda c: c.data.startswith('view_'))
+async def view_item(call: types.CallbackQuery):
+    key = call.data.split('_')[1]
+    item = CATALOG[key]
+    kb = InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        InlineKeyboardButton("100г", callback_data=f"add_{key}_100"),
+        InlineKeyboardButton("500г", callback_data=f"add_{key}_500"),
+        InlineKeyboardButton("1кг", callback_data=f"add_{key}_1000")
+    )
+    kb.add(InlineKeyboardButton("🔙 К каталогу", callback_data="menu_catalog"))
+    await call.message.delete()
+    await bot.send_photo(call.from_user.id, item['image'], 
+                         caption=f"💎 {item['name']}\n{item['desc']}\n\nЦена: {item['price']}р/кг", 
+                         reply_markup=kb)
+
+@dp.callback_query_handler(lambda c: c.data.startswith('add_'))
+async def add_to_cart(call: types.CallbackQuery):
+    _, key, weight = call.data.split('_')
+    user_id = call.from_user.id
+    w = int(weight)
+    price = int(CATALOG[key]['price'] * (w/1000) if w >= 500 else CATALOG[key]['price'] * 0.3)
+    
+    if user_id not in USER_CARTS: USER_CARTS[user_id] = {"items": [], "promo": 0}
+    USER_CARTS[user_id]['items'].append({"name": CATALOG[key]['name'], "weight": w, "price": price})
+    
+    await call.answer(f"✅ Добавлено!")
+    await bot.send_message(user_id, "Товар в корзине. Что дальше?", reply_markup=main_menu_kb())
+
+@dp.callback_query_handler(lambda c: c.data == 'cart_show')
+async def show_cart(call: types.CallbackQuery):
+    cart = USER_CARTS.get(call.from_user.id, {"items": []})
+    if not cart['items']: return await call.answer("Пусто!", show_alert=True)
+    
+    total = sum(i['price'] for i in cart['items'])
+    text = "🛒 Корзина:\n" + "\n".join([f"- {i['name']} {i['weight']}г: {i['price']}р" for i in cart['items']])
+    text += f"\n\nИтого: {total}р"
+    
+    kb = InlineKeyboardMarkup().add(InlineKeyboardButton("✅ Оформить", callback_data="checkout"))
+    kb.add(InlineKeyboardButton("🗑 Очистить", callback_data="cart_clear"))
+    await call.message.answer(text, reply_markup=kb)
+
+@dp.callback_query_handler(lambda c: c.data == 'cart_clear')
+async def clear_cart(call: types.CallbackQuery):
+    USER_CARTS[call.from_user.id] = {"items": [], "promo": 0}
+    await call.answer("Очищено")
+    await call.message.edit_text("Корзина пуста", reply_markup=main_menu_kb())
+
+@dp.callback_query_handler(lambda c: c.data == "checkout")
+async def start_checkout(call: types.CallbackQuery):
+    await OrderState.WaitingForName.set()
+    await call.message.answer("📝 Введите ФИО:")
+
+@dp.message_handler(state=OrderState.WaitingForName)
+async def get_name(message: types.Message, state: FSMContext):
+    await state.update_data(name=message.text)
+    await OrderState.WaitingForEmail.set()
+    await message.answer("📧 Введите Email:")
+
+@dp.message_handler(state=OrderState.WaitingForEmail)
+async def get_email(message: types.Message, state: FSMContext):
+    await state.update_data(email=message.text)
+    await OrderState.WaitingForAddress.set()
+    await message.answer("🏠 Введите адрес доставки:")
+
+@dp.message_handler(state=OrderState.WaitingForAddress)
+async def get_address(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    order_id = random.randint(1111, 9999)
+    cart = USER_CARTS[message.from_user.id]
+    total = sum(i['price'] for i in cart['items'])
+    await state.update_data(order_id=order_id, total=total, address=message.text)
+    
+    await message.answer(f"💳 К оплате {total}р\nКарта: `{CARD_INFO}`\nКод: `{order_id}`\nПришлите скриншот чека:")
+    await OrderState.WaitingForPayment.set()
+
+@dp.message_handler(state=OrderState.WaitingForPayment, content_types=['photo'])
+async def finish(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    report = f"🛍 ЗАКАЗ #{data['order_id']}\nКлиент: {data['name']}\nСумма: {data['total']}р\nАдрес: {data['address']}\nEmail: {data['email']}"
+    await bot.send_photo(ADMIN_ID, message.photo[-1].file_id, caption=report)
+    await message.answer("✅ Принято! Ангелина Андреевна вышлет чек.")
+    USER_CARTS[message.from_user.id] = {"items": [], "promo": 0}
+    await state.finish()
+
+async def on_shutdown(dp):
+    await bot.close()
+    await storage.close()
+
+if __name__ == '__main__':
+    executor.start_polling(dp, on_shutdown=on_shutdown)
